@@ -1,0 +1,88 @@
+name: "🪟 Temporary Windows Native SSH Test & Format Verification"
+
+on:
+  push:
+    branches:
+      - "ci/windows-ssh-verify"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  windows-ssh-tests:
+    name: "🪟 Windows Native Rust Tests (antigravity_ssh)"
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: "📥 Checkout"
+        uses: actions/checkout@v5
+
+      - name: "🦀 Setup Rust"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: "📐 Check rustfmt on modified antigravity_ssh files"
+        shell: pwsh
+        run: |
+          rustfmt --edition 2021 --check `
+            src-tauri/src/modules/antigravity_ssh.rs `
+            src-tauri/src/modules/antigravity_ssh/common.rs `
+            src-tauri/src/modules/antigravity_ssh/macos.rs `
+            src-tauri/src/modules/antigravity_ssh/windows.rs `
+            src-tauri/src/modules/antigravity_ssh/switching.rs
+
+      - name: "💾 Host build cache"
+        uses: ./.github/actions/host-build-cache
+        with:
+          target: windows
+
+      - name: "🧪 Native Windows Rust unit tests (antigravity_ssh)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $jsonLines = cargo test --locked --package cockpit-tools --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $testExe = $jsonLines |
+            ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
+            Where-Object { $_ -and $_.reason -eq 'compiler-artifact' -and $_.profile.test -eq $true -and $_.executable } |
+            Select-Object -Last 1 -ExpandProperty executable
+          if (-not $testExe -or -not (Test-Path -LiteralPath $testExe)) {
+            throw "Failed to locate compiled lib test executable"
+          }
+          Write-Host "Located lib test executable: $testExe"
+
+          $manifestContent = @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <dependency>
+              <dependentAssembly>
+                <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+              </dependentAssembly>
+            </dependency>
+          </assembly>
+          '@
+          $mt = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe' |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($mt) {
+            $manifestPath = Join-Path $env:TEMP 'cockpit-test-comctl6.manifest'
+            Set-Content -LiteralPath $manifestPath -Value $manifestContent -Encoding UTF8
+            & $mt.FullName -nologo -manifest $manifestPath -outputresource:"$testExe;#1"
+            if ($LASTEXITCODE -ne 0) { throw "mt.exe manifest embedding failed" }
+            Write-Host "Embedded Common-Controls v6 manifest into $testExe"
+          } else {
+            Set-Content -LiteralPath "$testExe.manifest" -Value $manifestContent -Encoding UTF8
+          }
+
+          $loader = Get-ChildItem -Path target\debug\build -Filter WebView2Loader.dll -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if ($loader) {
+            Write-Host "Adding WebView2Loader.dll directory to PATH: $($loader.DirectoryName)"
+            $env:PATH = "$($loader.DirectoryName);$env:PATH"
+          }
+
+          & $testExe antigravity_ssh --nocapture --test-threads=1
+          exit $LASTEXITCODE
