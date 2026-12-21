@@ -1,0 +1,236 @@
+name: "🧪 Temporary macOS/Windows SSH Sync Verification"
+
+on:
+  push:
+    branches:
+      - "ci/macos-ssh-verify"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  macos-ssh-verify:
+    name: "🍎 macOS ARM64 Tests, OpenSSH E2E & Test Build"
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: "📥 Checkout"
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: "🟢 Setup Node.js"
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: "📦 Install frontend dependencies"
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: "🦀 Setup Rust"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: "💾 Host build cache"
+        uses: ./.github/actions/host-build-cache
+        with:
+          target: macos-aarch64
+
+      - name: "🧪 Native macOS Rust unit tests (antigravity_ssh)"
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib antigravity_ssh -- --nocapture
+
+      - name: "🧪 Frontend build & macOS UI test"
+        run: |
+          npm run sync-version
+          npx tsc --noEmit
+          npm test
+          npx vite build
+
+      - name: "🧱 Build unsigned macOS ARM64 .app bundle"
+        run: |
+          npm run tauri -- build --target aarch64-apple-darwin --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          ls -la "target/aarch64-apple-darwin/release/bundle/macos/Cockpit Tools.app/Contents/MacOS"
+
+      - name: "🔐 macOS OpenSSH KnownHostsCommand E2E test"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh -V
+          APP_BIN="target/aarch64-apple-darwin/release/bundle/macos/Cockpit Tools.app/Contents/MacOS/cockpit-tools"
+          test -x "$APP_BIN"
+
+          WORK="$(mktemp -d "${TMPDIR:-/tmp}/ag-ssh-e2e.XXXXXX")"
+          trap 'if [ -n "${SSHD_PID:-}" ]; then kill "$SSHD_PID" 2>/dev/null || true; fi; rm -rf "$WORK"' EXIT
+
+          # Place the binary inside a path with spaces & Chinese chars to test OpenSSH argv_split quoting
+          SPECIAL_DIR="$WORK/测试 App Space/Cockpit Tools.app/Contents/MacOS"
+          mkdir -p "$SPECIAL_DIR"
+          cp "$APP_BIN" "$SPECIAL_DIR/cockpit-tools"
+          chmod +x "$SPECIAL_DIR/cockpit-tools"
+          QUOTED_BIN="\"$SPECIAL_DIR/cockpit-tools\""
+
+          ssh-keygen -t ed25519 -N "" -f "$WORK/host_key" -q
+          ssh-keygen -t ed25519 -N "" -f "$WORK/user_key" -q
+          cp "$WORK/user_key.pub" "$WORK/authorized_keys"
+          chmod 600 "$WORK/authorized_keys" "$WORK/host_key" "$WORK/user_key"
+
+          PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+          cat > "$WORK/sshd_config" <<SSHD_EOF
+          Port $PORT
+          ListenAddress 127.0.0.1
+          HostKey $WORK/host_key
+          PidFile $WORK/sshd.pid
+          AuthorizedKeysFile $WORK/authorized_keys
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+          StrictModes no
+          UsePAM no
+          Subsystem sftp internal-sftp
+          SSHD_EOF
+
+          /usr/sbin/sshd -D -e -f "$WORK/sshd_config" > "$WORK/sshd.log" 2>&1 &
+          SSHD_PID=$!
+
+          READY=0
+          for _ in $(seq 1 30); do
+            if nc -z 127.0.0.1 "$PORT" 2>/dev/null; then READY=1; break; fi
+            sleep 0.2
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "sshd failed to start:"
+            cat "$WORK/sshd.log"
+            exit 1
+          fi
+
+          HOST_PUB="$(cat "$WORK/host_key.pub")"
+          echo "[127.0.0.1]:$PORT $HOST_PUB" > "$WORK/known_hosts"
+          chmod 600 "$WORK/known_hosts"
+
+          PROOF_NAME="cockpit-antigravity-ssh-AbCdEf0123456789GhIjKlMn"
+          TARGET_ID="$(printf 'a%.0s' {1..64})"
+          PROOF_PATH="${TMPDIR%/}/$PROOF_NAME"
+          rm -f "$PROOF_PATH"
+          touch "$PROOF_PATH"
+          chmod 600 "$PROOF_PATH"
+
+          # 1. Valid known_hosts must succeed and write the exact SHA-256 identity proof
+          OUT="$(/usr/bin/ssh \
+            -F /dev/null \
+            -i "$WORK/user_key" \
+            -p "$PORT" \
+            -T \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$WORK/known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null \
+            -o FingerprintHash=sha256 \
+            -o UpdateHostKeys=no \
+            -o BatchMode=yes \
+            -o NumberOfPasswordPrompts=0 \
+            -o ClearAllForwardings=yes \
+            -o ForwardAgent=no \
+            -o ForwardX11=no \
+            -o PermitLocalCommand=no \
+            -o RemoteCommand=none \
+            -o ControlMaster=no \
+            -o ControlPath=none \
+            -o ConnectTimeout=7 \
+            -o "KnownHostsCommand=$QUOTED_BIN --antigravity-ssh-host-key-proof $PROOF_NAME $TARGET_ID %I %h %p %r %k %f" \
+            -- "127.0.0.1" "echo ok")"
+
+          test "$OUT" = "ok"
+          RECORDED="$(cat "$PROOF_PATH")"
+          echo "Recorded proof identity: $RECORDED"
+
+          # OpenSSH %k expands to HostKeyAlias if set, otherwise the original CLI hostname (127.0.0.1).
+          EXPECTED="$(python3 - "$TARGET_ID" "127.0.0.1" "$PORT" "$(whoami)" "127.0.0.1" "$WORK/host_key.pub" <<'PY_EOF'
+          import base64, hashlib, subprocess, sys
+          target_id, host, port, user, alias, pub_path = sys.argv[1:]
+          fp_line = subprocess.check_output(["ssh-keygen", "-lf", pub_path, "-E", "sha256"], text=True)
+          fp = fp_line.split()[1]
+          assert fp.startswith("SHA256:")
+          raw_fp = base64.b64decode(fp[len("SHA256:"):] + "===")
+          h = hashlib.sha256()
+          for part in (target_id, host, user, alias):
+              h.update(part.encode("utf-8") + b"\x00")
+          h.update(int(port).to_bytes(2, "big"))
+          h.update(raw_fp)
+          print(h.hexdigest())
+          PY_EOF
+          )"
+          echo "Expected proof identity: $EXPECTED"
+          test "$RECORDED" = "$EXPECTED"
+
+          # 2. Unknown host (empty known_hosts) must be rejected (StrictHostKeyChecking=yes preserved)
+          : > "$WORK/empty_known_hosts"
+          if /usr/bin/ssh \
+            -F /dev/null \
+            -i "$WORK/user_key" \
+            -p "$PORT" \
+            -T \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$WORK/empty_known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null \
+            -o FingerprintHash=sha256 \
+            -o BatchMode=yes \
+            -o "KnownHostsCommand=$QUOTED_BIN --antigravity-ssh-host-key-proof $PROOF_NAME $TARGET_ID %I %h %p %r %k %f" \
+            -- "127.0.0.1" "echo should-not-run" 2>/dev/null; then
+            echo "ERROR: Unknown host was unexpectedly accepted!"
+            exit 1
+          fi
+
+          # 3. Mismatched host key must be rejected
+          ssh-keygen -t ed25519 -N "" -f "$WORK/wrong_host_key" -q
+          echo "[127.0.0.1]:$PORT $(cat "$WORK/wrong_host_key.pub")" > "$WORK/wrong_known_hosts"
+          if /usr/bin/ssh \
+            -F /dev/null \
+            -i "$WORK/user_key" \
+            -p "$PORT" \
+            -T \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$WORK/wrong_known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null \
+            -o FingerprintHash=sha256 \
+            -o BatchMode=yes \
+            -o "KnownHostsCommand=$QUOTED_BIN --antigravity-ssh-host-key-proof $PROOF_NAME $TARGET_ID %I %h %p %r %k %f" \
+            -- "127.0.0.1" "echo should-not-run" 2>/dev/null; then
+            echo "ERROR: Mismatched host key was unexpectedly accepted!"
+            exit 1
+          fi
+
+          rm -f "$PROOF_PATH"
+          echo "✅ macOS OpenSSH KnownHostsCommand E2E verification passed!"
+
+      - name: "📦 Package unsigned macOS ARM64 test artifact & SHA-256"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          FEATURE_SHA="$(git rev-parse HEAD~1)"
+          SHORT_SHA="${FEATURE_SHA:0:8}"
+          ARCHIVE="artifacts/cockpit-tools-macos-arm64-ssh-sync-test-${SHORT_SHA}.tar.gz"
+          tar -C "target/aarch64-apple-darwin/release/bundle/macos" -czf "$ARCHIVE" "Cockpit Tools.app"
+          (cd artifacts && shasum -a 256 "$(basename "$ARCHIVE")" > SHA256SUMS.txt)
+          cat artifacts/SHA256SUMS.txt
+          {
+            echo "### 🍎 Unsigned macOS ARM64 Test Build"
+            echo "- Feature commit: \`${FEATURE_SHA}\`"
+            echo "- Archive: \`$(basename "$ARCHIVE")\`"
+            echo '```'
+            cat artifacts/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "📤 Upload unsigned macOS ARM64 test build"
+        uses: actions/upload-artifact@v6
+        with:
+          name: cockpit-tools-macos-arm64-ssh-sync-test
+          path: artifacts/
+          retention-days: 14
+
